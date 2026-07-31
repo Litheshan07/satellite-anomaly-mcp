@@ -23,7 +23,7 @@ export function registerReportsModule(server: NitroServer) {
         time_window: `${args.time_window_minutes || 60} minutes`,
         total_evaluations: history.length,
         anomalies_flagged: anomalyEvents.length,
-        current_status: history.length > 0 ? history[0].decision : 'UNKNOWN',
+        current_status: history.length > 0 ? history[0].class : 'UNKNOWN',
         diagnostic_summary: anomalyEvents.length === 0
           ? 'No spacecraft fault detected. System nominal.'
           : `Detected ${anomalyEvents.length} fault event(s). Primary cause: ${anomalyEvents[0].reason}`,

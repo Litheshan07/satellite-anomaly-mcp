@@ -140,7 +140,7 @@ class TelemetryStore {
   }
 
   public getAnomalyEvents(): EvaluationResult[] {
-    return this.history.filter(item => item.decision !== 'NOMINAL');
+    return this.history.filter(item => item.class !== 'NOMINAL');
   }
 
   public clearHistory(): void {
