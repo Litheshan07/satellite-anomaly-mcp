@@ -1,5 +1,64 @@
 import { NitroServer } from '../../sdk/nitrostack';
 import { telemetryStore } from '../../db/telemetryStore.js';
+import { TelemetryFrame } from '../../config/thresholds.js';
+
+const BASELINES = {
+  bus_voltage: { mean: 28.0, std: 0.5 },
+  battery_temp: { mean: 22.5, std: 2.0 },
+  tumbling_rate: { mean: 0.02, std: 0.05 },
+  gyro_star_residual: { mean: 0.05, std: 0.1 },
+  seu_counter: { mean: 0, std: 1.0 }
+};
+
+function calculateNovelty(latest: TelemetryFrame, history: TelemetryFrame[]) {
+  const keys = ['bus_voltage', 'battery_temp', 'tumbling_rate', 'gyro_star_residual', 'seu_counter'] as const;
+  
+  let totalSqZ = 0;
+  const zScores: Record<string, number> = {};
+  const alpha = Math.min(1.0, history.length / 10);
+  
+  for (const key of keys) {
+    const base = BASELINES[key];
+    const rawVal = latest[key];
+    const latestVal = typeof rawVal === 'number' && !Number.isNaN(rawVal) ? rawVal : base.mean;
+    
+    let histMean = base.mean;
+    let histStd = base.std;
+    
+    if (history.length > 0) {
+      const vals = history.map(h => {
+        const v = h[key];
+        return typeof v === 'number' && !Number.isNaN(v) ? v : base.mean;
+      });
+      const sum = vals.reduce((a, b) => a + b, 0);
+      histMean = sum / vals.length;
+      
+      const sqDiffs = vals.map(v => Math.pow(v - histMean, 2));
+      const variance = sqDiffs.reduce((a, b) => a + b, 0) / vals.length;
+      histStd = Math.sqrt(variance);
+    }
+    
+    const blendedMean = alpha * histMean + (1 - alpha) * base.mean;
+    const blendedStd = Math.sqrt(alpha * Math.pow(histStd, 2) + (1 - alpha) * Math.pow(base.std, 2)) || 0.01;
+    
+    const z = blendedStd > 0 ? (latestVal - blendedMean) / blendedStd : 0;
+    const safeZ = Number.isNaN(z) ? 0 : z;
+    zScores[key] = parseFloat(safeZ.toFixed(4));
+    totalSqZ += safeZ * safeZ;
+  }
+  
+  const distance = Math.sqrt(totalSqZ);
+  // Sigmoid scaling: maps distance to a [0, 1] range.
+  // 5 degrees of freedom mean distance is ~2.1.
+  // Threshold = 3.0, scale = 1.0.
+  const noveltyScore = 1 / (1 + Math.exp(-(distance - 3.0) / 1.0));
+  
+  return {
+    noveltyScore,
+    distance,
+    zScores
+  };
+}
 
 export function registerAnomalyModule(server: NitroServer) {
   server.registerTool({
@@ -91,14 +150,77 @@ export function registerAnomalyModule(server: NitroServer) {
     handler: async (args: { sample_window?: number }) => {
       const windowSize = args.sample_window || 10;
       const history = telemetryStore.getHistory(windowSize);
+      const latest = telemetryStore.getCurrentTelemetry();
+      
+      const { noveltyScore, distance, zScores } = calculateNovelty(
+        latest,
+        history.map(h => h.telemetry)
+      );
+      
       const anomalies = telemetryStore.getAnomalyEvents();
 
       return {
         evaluated_frames: history.length,
         detected_anomalies: anomalies.length,
-        novelty_score: anomalies.length > 0 ? 0.85 : 0.05,
-        status: anomalies.length > 0 ? 'ANOMALOUS_PATTERN_DETECTED' : 'PATTERN_NOMINAL',
-        recent_anomalies: anomalies
+        novelty_score: parseFloat(noveltyScore.toFixed(4)),
+        mahalanobis_distance: parseFloat(distance.toFixed(4)),
+        z_scores: zScores,
+        status: noveltyScore > 0.5 ? 'ANOMALOUS_PATTERN_DETECTED' : 'PATTERN_NOMINAL',
+        recent_anomalies: anomalies.slice(0, 5)
+      };
+    }
+  });
+
+  server.registerTool({
+    name: 'export_training_dataset',
+    description: 'Exports labeled anomaly history dataset for ground-based ML model retraining.',
+    parameters: {
+      type: 'object',
+      properties: {
+        min_confidence: { type: 'number', description: 'Minimum evaluation confidence to include (0.0 to 1.0)' },
+        satellite_id: { type: 'string', description: 'Filter dataset by specific satellite identifier' }
+      }
+    },
+    handler: async (args: { min_confidence?: number; satellite_id?: string }) => {
+      const minConfidence = args.min_confidence ?? 0.0;
+      const satelliteId = args.satellite_id;
+      
+      let events = telemetryStore.getAnomalyEvents();
+      
+      if (satelliteId) {
+        events = events.filter(e => e.telemetry.satellite_id === satelliteId);
+      }
+      
+      events = events.filter(e => e.confidence >= minConfidence);
+      
+      const dataset = events.map(e => ({
+        timestamp: e.timestamp,
+        satellite_id: e.telemetry.satellite_id,
+        features: {
+          bus_voltage: e.telemetry.bus_voltage,
+          battery_temp: e.telemetry.battery_temp,
+          tumbling_rate: e.telemetry.tumbling_rate,
+          gyro_star_residual: e.telemetry.gyro_star_residual,
+          seu_counter: e.telemetry.seu_counter,
+          is_saa_crossing: e.telemetry.is_saa_crossing
+        },
+        label: {
+          class: e.class,
+          decision: e.decision,
+          confidence: e.confidence
+        }
+      }));
+      
+      return {
+        satellite_id: satelliteId || 'ALL',
+        sample_count: dataset.length,
+        exported_at: new Date().toISOString(),
+        dataset: dataset,
+        schema: {
+          features: ['bus_voltage', 'battery_temp', 'tumbling_rate', 'gyro_star_residual', 'seu_counter', 'is_saa_crossing'],
+          classes: ['Nominal', 'Space-Weather Glitch', 'Sensor Fault', 'True Anomaly'],
+          decisions: ['NOMINAL', 'CONTINUE_MISSION', 'ISOLATE_SENSOR', 'SAFE_MODE']
+        }
       };
     }
   });

@@ -1,4 +1,18 @@
 import { TelemetryFrame, EvaluationResult } from '../config/thresholds.js';
+import * as fs from 'fs';
+import * as path from 'path';
+
+const DATA_DIR = path.join(process.cwd(), 'data');
+const DATA_FILE = path.join(DATA_DIR, 'telemetry_history.json');
+
+export interface TelemetryFeatures {
+  gyro_residual_rate_of_change: number;
+  gyro_residual_persistence_count: number;
+  gyro_residual_mean: number;
+  gyro_residual_variance: number;
+  bus_voltage_rate_of_change: number;
+  battery_temp_rate_of_change: number;
+}
 
 class TelemetryStore {
   private history: EvaluationResult[] = [];
@@ -13,6 +27,101 @@ class TelemetryStore {
     satellite_id: 'SAT-ALPHA-1'
   };
 
+  public getRollingFeatures(current: TelemetryFrame): TelemetryFeatures {
+    const currentSatId = current.satellite_id || 'SAT-ALPHA-1';
+    const satHistory = this.history
+      .filter(h => (h.telemetry.satellite_id || 'SAT-ALPHA-1') === currentSatId)
+      .map(h => h.telemetry);
+    const frames = [current, ...satHistory];
+    
+    // Compute rate of change (per second)
+    let gyro_residual_rate_of_change = 0;
+    let bus_voltage_rate_of_change = 0;
+    let battery_temp_rate_of_change = 0;
+    
+    if (frames.length > 1) {
+      const curr = frames[0];
+      const prev = frames[1];
+      const currTime = curr.timestamp ? new Date(curr.timestamp).getTime() : Date.now();
+      const prevTime = prev.timestamp ? new Date(prev.timestamp).getTime() : currTime - 1000;
+      const dt = (currTime - prevTime) / 1000;
+      const dtSafe = dt > 0 ? dt : 1.0;
+      
+      const currGyro = Number.isNaN(curr.gyro_star_residual) ? 0 : curr.gyro_star_residual;
+      const prevGyro = Number.isNaN(prev.gyro_star_residual) ? 0 : prev.gyro_star_residual;
+      const currVolt = Number.isNaN(curr.bus_voltage) ? 28 : curr.bus_voltage;
+      const prevVolt = Number.isNaN(prev.bus_voltage) ? 28 : prev.bus_voltage;
+      const currTemp = Number.isNaN(curr.battery_temp) ? 20 : curr.battery_temp;
+      const prevTemp = Number.isNaN(prev.battery_temp) ? 20 : prev.battery_temp;
+
+      gyro_residual_rate_of_change = (currGyro - prevGyro) / dtSafe;
+      bus_voltage_rate_of_change = (currVolt - prevVolt) / dtSafe;
+      battery_temp_rate_of_change = (currTemp - prevTemp) / dtSafe;
+    }
+    
+    // Persistence count: consecutive frames where gyro_star_residual > 0.5
+    const gyro_threshold = 0.5;
+    let gyro_residual_persistence_count = 0;
+    for (const frame of frames) {
+      const g = Number.isNaN(frame.gyro_star_residual) ? 0 : frame.gyro_star_residual;
+      if (g > gyro_threshold) {
+        gyro_residual_persistence_count++;
+      } else {
+        break;
+      }
+    }
+    
+    // Mean and Variance of gyro residual
+    const gyro_residuals = frames.map(f => Number.isNaN(f.gyro_star_residual) ? 0 : f.gyro_star_residual);
+    const sum = gyro_residuals.reduce((a, b) => a + b, 0);
+    const gyro_residual_mean = gyro_residuals.length > 0 ? sum / gyro_residuals.length : 0;
+    
+    const sqDiffs = gyro_residuals.map(v => Math.pow(v - gyro_residual_mean, 2));
+    const gyro_residual_variance = gyro_residuals.length > 0 ? sqDiffs.reduce((a, b) => a + b, 0) / gyro_residuals.length : 0;
+    
+    return {
+      gyro_residual_rate_of_change,
+      gyro_residual_persistence_count,
+      gyro_residual_mean,
+      gyro_residual_variance,
+      bus_voltage_rate_of_change,
+      battery_temp_rate_of_change
+    };
+  }
+
+  constructor() {
+    this.loadHistory();
+  }
+
+  private loadHistory(): void {
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      if (fs.existsSync(DATA_FILE)) {
+        const raw = fs.readFileSync(DATA_FILE, 'utf-8');
+        this.history = JSON.parse(raw);
+        if (this.history.length > 0) {
+          this.currentTelemetry = { ...this.history[0].telemetry };
+        }
+        console.error(`[TelemetryStore] Loaded ${this.history.length} evaluation records from persistent storage.`);
+      }
+    } catch (err) {
+      console.error('[TelemetryStore] Failed to load telemetry history from disk:', err);
+    }
+  }
+
+  private saveHistory(): void {
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      fs.writeFileSync(DATA_FILE, JSON.stringify(this.history, null, 2), 'utf-8');
+    } catch (err) {
+      console.error('[TelemetryStore] Failed to persist telemetry history to disk:', err);
+    }
+  }
+
   public getCurrentTelemetry(): TelemetryFrame {
     return { ...this.currentTelemetry };
   }
@@ -23,6 +132,7 @@ class TelemetryStore {
       this.history.pop();
     }
     this.currentTelemetry = { ...result.telemetry };
+    this.saveHistory();
   }
 
   public getHistory(limit: number = 10): EvaluationResult[] {
@@ -31,6 +141,27 @@ class TelemetryStore {
 
   public getAnomalyEvents(): EvaluationResult[] {
     return this.history.filter(item => item.decision !== 'NOMINAL');
+  }
+
+  public clearHistory(): void {
+    this.history = [];
+    this.currentTelemetry = {
+      bus_voltage: 28.0,
+      battery_temp: 22.5,
+      tumbling_rate: 0.02,
+      gyro_star_residual: 0.05,
+      seu_counter: 0,
+      is_saa_crossing: false,
+      timestamp: new Date().toISOString(),
+      satellite_id: 'SAT-ALPHA-1'
+    };
+    try {
+      if (fs.existsSync(DATA_FILE)) {
+        fs.unlinkSync(DATA_FILE);
+      }
+    } catch (err) {
+      console.error('[TelemetryStore] Failed to delete telemetry history file:', err);
+    }
   }
 }
 
