@@ -1,6 +1,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, ListResourcesRequestSchema, ReadResourceRequestSchema, ListPromptsRequestSchema, GetPromptRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import * as http from 'http';
 
 export interface ToolDefinition {
   name: string;
@@ -132,5 +133,25 @@ export class NitroServer {
     const transport = new StdioServerTransport();
     await this.server.connect(transport);
     console.error(`[NitroStack] MCP Server started over official MCP STDIO transport.`);
+
+    const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+    const httpServer = http.createServer((req, res) => {
+      if (req.url === '/health' || req.url === '/' || req.url === '/ping') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          status: 'ok',
+          server: 'satellite-fault-isolation',
+          version: '1.0.0',
+          mcp: true
+        }));
+      } else {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Not Found' }));
+      }
+    });
+
+    httpServer.listen(port, () => {
+      console.error(`[NitroStack] Container HTTP endpoint active & listening on port ${port}`);
+    });
   }
 }
