@@ -152,8 +152,9 @@ export class NitroServer {
 
     const httpServer = http.createServer(async (req, res) => {
       res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-mcp-version');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', '*');
+      res.setHeader('Access-Control-Expose-Headers', '*');
 
       if (req.method === 'OPTIONS') {
         res.writeHead(204);
@@ -164,19 +165,12 @@ export class NitroServer {
       const reqUrl = req.url || '/';
       const parsedUrl = new URL(reqUrl, `http://localhost:${port}`);
 
-      if (parsedUrl.pathname === '/health' || parsedUrl.pathname === '/' || parsedUrl.pathname === '/ping') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          status: 'ok',
-          server: this.options.name,
-          version: this.options.version,
-          mcp: true
-        }));
-        return;
-      }
+      const acceptHeader = req.headers.accept || '';
+      const isSseRoute = acceptHeader.includes('text/event-stream') ||
+        ['/sse', '/mcp', '/mcp/sse', '/api/sse', '/api/mcp'].includes(parsedUrl.pathname);
 
-      if (parsedUrl.pathname === '/sse') {
-        console.error('[NitroStack] New SSE connection initializing...');
+      if (isSseRoute && req.method === 'GET') {
+        console.error(`[NitroStack] SSE connection initializing on route: ${parsedUrl.pathname}`);
         const sseTransport = new SSEServerTransport('/messages', res);
         this.sseTransports.set(sseTransport.sessionId, sseTransport);
 
@@ -190,7 +184,7 @@ export class NitroServer {
         return;
       }
 
-      if (parsedUrl.pathname === '/messages' && req.method === 'POST') {
+      if ((parsedUrl.pathname.includes('/messages') || parsedUrl.pathname.includes('/message')) && req.method === 'POST') {
         const sessionId = parsedUrl.searchParams.get('sessionId');
         const sseTransport = sessionId ? this.sseTransports.get(sessionId) : Array.from(this.sseTransports.values())[0];
 
@@ -200,6 +194,17 @@ export class NitroServer {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'No active SSE transport session found.' }));
         }
+        return;
+      }
+
+      if (parsedUrl.pathname === '/health' || parsedUrl.pathname === '/' || parsedUrl.pathname === '/ping') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          status: 'ok',
+          server: this.options.name,
+          version: this.options.version,
+          mcp: true
+        }));
         return;
       }
 
