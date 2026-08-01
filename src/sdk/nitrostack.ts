@@ -1,7 +1,9 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, ListResourcesRequestSchema, ReadResourceRequestSchema, ListPromptsRequestSchema, GetPromptRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import * as http from 'http';
+import { URL } from 'url';
 
 export interface ToolDefinition {
   name: string;
@@ -27,17 +29,20 @@ export interface PromptDefinition {
 
 export class NitroServer {
   private server: Server;
+  private options: { name: string; version: string; description: string };
   private tools: Map<string, ToolDefinition> = new Map();
   private resources: Map<string, ResourceDefinition> = new Map();
   private prompts: Map<string, PromptDefinition> = new Map();
+  private sseTransports: Map<string, SSEServerTransport> = new Map();
 
   constructor(options: { name: string; version: string; description: string }) {
+    this.options = options;
     this.server = new Server(
       { name: options.name, version: options.version },
       { capabilities: { tools: {}, resources: {}, prompts: {} } }
     );
 
-    this.setupHandlers();
+    this.setupHandlersForServer(this.server);
   }
 
   public registerTool(tool: ToolDefinition) {
@@ -64,8 +69,8 @@ export class NitroServer {
     return Array.from(this.prompts.values());
   }
 
-  private setupHandlers() {
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => {
+  private setupHandlersForServer(targetServer: Server) {
+    targetServer.setRequestHandler(ListToolsRequestSchema, async () => {
       return {
         tools: this.getTools().map(t => ({
           name: t.name,
@@ -75,7 +80,7 @@ export class NitroServer {
       };
     });
 
-    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    targetServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       const tool = this.tools.get(request.params.name);
       if (!tool) {
         throw new Error(`Tool ${request.params.name} not found`);
@@ -91,7 +96,7 @@ export class NitroServer {
       };
     });
 
-    this.server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    targetServer.setRequestHandler(ListResourcesRequestSchema, async () => {
       return {
         resources: this.getResources().map(r => ({
           uri: r.uri,
@@ -102,7 +107,7 @@ export class NitroServer {
       };
     });
 
-    this.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    targetServer.setRequestHandler(ReadResourceRequestSchema, async (request) => {
       const resource = this.resources.get(request.params.uri);
       if (!resource) {
         throw new Error(`Resource ${request.params.uri} not found`);
@@ -110,7 +115,7 @@ export class NitroServer {
       return await resource.handler();
     });
 
-    this.server.setRequestHandler(ListPromptsRequestSchema, async () => {
+    targetServer.setRequestHandler(ListPromptsRequestSchema, async () => {
       return {
         prompts: this.getPrompts().map(p => ({
           name: p.name,
@@ -120,7 +125,7 @@ export class NitroServer {
       };
     });
 
-    this.server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    targetServer.setRequestHandler(GetPromptRequestSchema, async (request) => {
       const prompt = this.prompts.get(request.params.name);
       if (!prompt) {
         throw new Error(`Prompt ${request.params.name} not found`);
@@ -129,29 +134,81 @@ export class NitroServer {
     });
   }
 
+  private createChildServer(): Server {
+    const s = new Server(
+      { name: this.options.name, version: this.options.version },
+      { capabilities: { tools: {}, resources: {}, prompts: {} } }
+    );
+    this.setupHandlersForServer(s);
+    return s;
+  }
+
   public async start() {
-    const transport = new StdioServerTransport();
-    await this.server.connect(transport);
+    const stdioTransport = new StdioServerTransport();
+    await this.server.connect(stdioTransport);
     console.error(`[NitroStack] MCP Server started over official MCP STDIO transport.`);
 
     const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-    const httpServer = http.createServer((req, res) => {
-      if (req.url === '/health' || req.url === '/' || req.url === '/ping') {
+
+    const httpServer = http.createServer(async (req, res) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-mcp-version');
+
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      const reqUrl = req.url || '/';
+      const parsedUrl = new URL(reqUrl, `http://localhost:${port}`);
+
+      if (parsedUrl.pathname === '/health' || parsedUrl.pathname === '/' || parsedUrl.pathname === '/ping') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           status: 'ok',
-          server: 'satellite-fault-isolation',
-          version: '1.0.0',
+          server: this.options.name,
+          version: this.options.version,
           mcp: true
         }));
-      } else {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Not Found' }));
+        return;
       }
+
+      if (parsedUrl.pathname === '/sse') {
+        console.error('[NitroStack] New SSE connection initializing...');
+        const sseTransport = new SSEServerTransport('/messages', res);
+        this.sseTransports.set(sseTransport.sessionId, sseTransport);
+
+        sseTransport.onclose = () => {
+          console.error(`[NitroStack] SSE Session ${sseTransport.sessionId} closed.`);
+          this.sseTransports.delete(sseTransport.sessionId);
+        };
+
+        const childServer = this.createChildServer();
+        await childServer.connect(sseTransport);
+        return;
+      }
+
+      if (parsedUrl.pathname === '/messages' && req.method === 'POST') {
+        const sessionId = parsedUrl.searchParams.get('sessionId');
+        const sseTransport = sessionId ? this.sseTransports.get(sessionId) : Array.from(this.sseTransports.values())[0];
+
+        if (sseTransport) {
+          await sseTransport.handlePostMessage(req, res);
+        } else {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'No active SSE transport session found.' }));
+        }
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not Found' }));
     });
 
     httpServer.listen(port, () => {
-      console.error(`[NitroStack] Container HTTP endpoint active & listening on port ${port}`);
+      console.error(`[NitroStack] Container HTTP & SSE endpoints active listening on port ${port}`);
     });
   }
 }
