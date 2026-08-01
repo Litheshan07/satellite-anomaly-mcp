@@ -4,6 +4,7 @@ import { registerAnomalyModule } from './modules/anomaly/anomaly.controller.js';
 import { registerAlertsModule } from './modules/alerts/alerts.controller.js';
 import { registerReportsModule } from './modules/reports/reports.controller.js';
 import { registerAuthModule } from './modules/auth/auth.controller.js';
+import { registerNasaModule } from './modules/nasa/nasa.controller.js';
 import { registerResources } from './resources/satelliteResources.js';
 import { registerPrompts } from './prompts/faultPrompts.js';
 
@@ -24,6 +25,7 @@ registerAnomalyModule(server);
 registerAlertsModule(server);
 registerReportsModule(server);
 registerAuthModule(server);
+registerNasaModule(server);
 
 // 2. Register MCP Resources
 registerResources(server);

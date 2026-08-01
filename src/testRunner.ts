@@ -4,6 +4,7 @@ import { registerAnomalyModule } from './modules/anomaly/anomaly.controller';
 import { registerAlertsModule } from './modules/alerts/alerts.controller';
 import { registerReportsModule } from './modules/reports/reports.controller';
 import { registerAuthModule } from './modules/auth/auth.controller';
+import { registerNasaModule } from './modules/nasa/nasa.controller';
 import { registerResources } from './resources/satelliteResources';
 import { registerPrompts } from './prompts/faultPrompts';
 import { telemetryStore } from './db/telemetryStore';
@@ -21,16 +22,17 @@ async function runTests() {
   registerAlertsModule(server);
   registerReportsModule(server);
   registerAuthModule(server);
+  registerNasaModule(server);
   registerResources(server);
   registerPrompts(server);
 
   const tools = server.getTools();
   console.log(`[Test] Total registered tools: ${tools.length}`);
-  if (tools.length !== 8) throw new Error(`Expected 8 tools, got ${tools.length}`);
+  if (tools.length !== 10) throw new Error(`Expected 10 tools, got ${tools.length}`);
 
   const resources = server.getResources();
   console.log(`[Test] Total registered resources: ${resources.length}`);
-  if (resources.length !== 3) throw new Error('Expected 3 resources');
+  if (resources.length !== 4) throw new Error('Expected 4 resources');
 
   const prompts = server.getPrompts();
   console.log(`[Test] Total registered prompts: ${prompts.length}`);
