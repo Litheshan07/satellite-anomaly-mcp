@@ -1,8 +1,35 @@
 import { TelemetryFrame, EvaluationResult } from '../config/thresholds.js';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
+function getWritableDataDir(): string {
+  if (process.env.DATA_DIR) {
+    return process.env.DATA_DIR;
+  }
+  const localDir = path.join(process.cwd(), 'data');
+  try {
+    if (!fs.existsSync(localDir)) {
+      fs.mkdirSync(localDir, { recursive: true });
+    }
+    const testFile = path.join(localDir, `.perm_test_${Date.now()}`);
+    fs.writeFileSync(testFile, 'test');
+    fs.unlinkSync(testFile);
+    return localDir;
+  } catch {
+    const tmpDir = path.join(os.tmpdir(), 'satellite_mcp_data');
+    try {
+      if (!fs.existsSync(tmpDir)) {
+        fs.mkdirSync(tmpDir, { recursive: true });
+      }
+    } catch {
+      // Ignore if tmpdir cannot be created
+    }
+    return tmpDir;
+  }
+}
+
+const DATA_DIR = getWritableDataDir();
 const DATA_FILE = path.join(DATA_DIR, 'telemetry_history.json');
 
 export interface TelemetryFeatures {
@@ -96,7 +123,7 @@ class TelemetryStore {
   private loadHistory(): void {
     try {
       if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+        try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
       }
       if (fs.existsSync(DATA_FILE)) {
         const raw = fs.readFileSync(DATA_FILE, 'utf-8');
@@ -107,18 +134,18 @@ class TelemetryStore {
         console.error(`[TelemetryStore] Loaded ${this.history.length} evaluation records from persistent storage.`);
       }
     } catch (err) {
-      console.error('[TelemetryStore] Failed to load telemetry history from disk:', err);
+      console.warn('[TelemetryStore] Operating in memory-only mode. Could not load telemetry history from disk:', (err as Error).message);
     }
   }
 
   private saveHistory(): void {
     try {
       if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+        try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
       }
       fs.writeFileSync(DATA_FILE, JSON.stringify(this.history, null, 2), 'utf-8');
     } catch (err) {
-      console.error('[TelemetryStore] Failed to persist telemetry history to disk:', err);
+      console.warn('[TelemetryStore] Operating in memory-only mode. Could not persist telemetry history to disk:', (err as Error).message);
     }
   }
 
@@ -160,7 +187,7 @@ class TelemetryStore {
         fs.unlinkSync(DATA_FILE);
       }
     } catch (err) {
-      console.error('[TelemetryStore] Failed to delete telemetry history file:', err);
+      console.warn('[TelemetryStore] Could not delete telemetry history file:', (err as Error).message);
     }
   }
 }
